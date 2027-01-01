@@ -136,6 +136,15 @@ To build it yourself instead: `cd rust && cargo build --release -p telesthitium`
   SPEC §2 no longer calls Control "always reliable". Stale implementation
   status corrected in SPEC.md, PROTOCOL_STATUS.md, LIBRARY_COMPLETION.md and
   this README. No code or wire change.
+- **A longer wait for a slow peer (SPEC §4.5, §6.4).**
+  `Band(..., peer_timeout=None)` and `Endpoint.add_key(psk,
+  peer_timeout=None)`: the seconds without an answer before a peer is given
+  up. With it a Channel frame is resent with backoff, up to every 5 s, and
+  given up after the same wait. It is a local choice that is never sent, so
+  set it on both sides. Left out, nothing changes: 15 s, and 10 resends 0.5 s
+  apart. `WebSocketTransport(..., receive_timeout=None)` goes with it: a
+  connection on which nothing arrives for that long is replaced, so a machine
+  that moved to another network is back long before the wait is over.
 - **Link lifecycle (SPEC §4.11, §6.7).** `Band(..., reconnect=False)`: when
   on, HELLO is resent until answered and after `PEER_TIMEOUT` of silence,
   and Channels are reset when a peer starts a new session, says GOODBYE,

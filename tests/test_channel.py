@@ -391,6 +391,60 @@ async def test_dead_peer_retransmit_gives_up(pair):
     assert pair.a._retransmit_task.done()
 
 
+async def test_peer_timeout_backs_off_and_gives_up_after_the_wait(pair):
+    # §6.4, §6.7 (g): with a peer_timeout the resends spread out, and the
+    # channel goes on for that long.
+    await pair.establish()
+    pair.a.rto = 0.01
+    pair.a.peer_timeout = 0.8
+    began = time.monotonic()
+    pair.a.send(b"into-the-void")
+    while pair.a._state != "CLOSED" and time.monotonic() - began < 3.0:
+        await asyncio.sleep(0.01)
+    assert pair.a._state == "CLOSED"
+    assert time.monotonic() - began >= 0.8
+    # One per RTO would be about 80; doubling to peer_timeout / MAX_RETRIES is 13.
+    assert chmod.MAX_RETRIES < len(pair.ta.sent) < 20
+
+
+async def test_peer_timeout_delivers_to_a_peer_that_stood_still(pair):
+    # Without it the channel gives up after 10 RTOs (0.1 s here).
+    await pair.establish()
+    messages = []
+    pair.b.on_message(messages.append)
+    pair.a.rto = 0.01
+    pair.a.peer_timeout = 2.0
+    pair.a.send(b"late")
+    await asyncio.sleep(0.5)
+    assert pair.a._state == "ESTABLISHED"
+    pair.deliver()
+    assert messages == [b"late"]
+    assert not pair.a._send_buffer
+
+
+async def test_peer_timeout_own_standstill_is_not_the_peers(pair):
+    # This side's clock alone ran past the peer_timeout (its loop stood
+    # still): the frame is resent, not given up.
+    await pair.establish()
+    pair.a.rto = 0.01
+    pair.a.peer_timeout = 1.0
+    pair.a.send(b"x")
+    for frame in pair.a._send_buffer.values():
+        frame.first_sent_at -= 60
+        frame.sent_at -= 60
+    await asyncio.sleep(0.05)
+    assert pair.a._state == "ESTABLISHED"
+    pair.deliver()
+    assert not pair.a._send_buffer
+
+
+def test_resends_by_default_are_one_rto_apart(pair):
+    assert pair.a.peer_timeout is None
+    assert {pair.a._resend_after(n) for n in range(12)} == {chmod.DEFAULT_RTO}
+    pair.a.peer_timeout = 90
+    assert [pair.a._resend_after(n) for n in (0, 1, 2, 3, 4, 99)] == [0.5, 1, 2, 4, 5, 5]
+
+
 # ------------------------------------------------------------- fragmentation
 
 async def test_send_message_5000_bytes_round_trips(pair):

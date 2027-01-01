@@ -317,6 +317,32 @@ async def test_connection_that_delivered_a_frame_retries_after_reconnect_min():
         assert 0.05 + 0.05 * 0.8 - 0.01 <= gap <= 0.05 + 0.05 * 1.2 + 0.1, gaps
 
 
+@pytest.mark.asyncio
+async def test_receive_timeout_replaces_a_silent_connection():
+    # §9.3: a path can go with no close and no error. Nothing received for
+    # receive_timeout -> a new connection; one that is heard from stays.
+    frame = bytes(16) + bytes([ChannelType.STREAM]) + bytes(MIN_PACKET_SIZE - 17)
+
+    async def talk_then_stop(conn):
+        if len(server.conns) == 1:
+            for _ in range(5):
+                await conn.send(frame)
+                await asyncio.sleep(0.1)
+
+    async with RecordingServer(talk_then_stop) as server:
+        transport = WebSocketTransport(server.url, reconnect_min=0.02,
+                                       receive_timeout=0.3)
+        transport.on_connected = lambda: transport.send(None, frame)
+        transport.start()
+        run = asyncio.create_task(transport.run())
+        await asyncio.sleep(0.6)
+        assert len(server.conns) == 1       # talking: kept past receive_timeout
+        await asyncio.sleep(0.6)
+        assert len(server.conns) >= 2       # silent: replaced
+        await transport.stop()
+        await asyncio.gather(run, return_exceptions=True)
+
+
 def test_base_package_works_without_websockets():
     # The extra is optional (decision 4): without it the package imports,
     # a UDP Band runs, and only the WebSocket module says what to install.

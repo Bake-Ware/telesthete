@@ -117,8 +117,9 @@ def bands():
             t.cancel()
 
 
-def make(bands, addr, epoch, reconnect=False, name=None):
-    kw = {"reconnect": True} if reconnect else {}
+def make(bands, addr, epoch, reconnect=False, name=None, **kw):
+    if reconnect:
+        kw["reconnect"] = True
     b = Band(PSK, hostname=name or f"h{addr[1]}", bind_address=addr[0],
              bind_port=addr[1], session_epoch=epoch, **kw)
     bands.append(b)
@@ -300,6 +301,31 @@ async def test_target_lost_after_silence_is_hello_again(net, bands, monkeypatch)
     assert await until(lambda: any(is_hello(p) for p in net.sent(A, B, since=mark)), 1.0)
     net.partitioned = False
     assert await until(lambda: B in a.peers, 3.0)
+
+
+async def test_peer_timeout_keeps_a_silent_target(net, bands, monkeypatch):
+    # §4.5: PEER_TIMEOUT is a default. A band with its own keeps the target
+    # through a silence that loses it for a band without, and tells its peers
+    # and channels.
+    monkeypatch.setattr(band_mod, "_PEER_TIMEOUT", 0.6)
+    a = make(bands, A, 1000, reconnect=True, peer_timeout=2.0)
+    b = make(bands, B, 2000)
+    await a.start(); await b.start()
+    await connected(a, A, b, B)
+    assert a.peers[B].keepalive_timeout == 2.0
+    assert a.channel(7, B).peer_timeout == 2.0
+    assert b.peers[A].keepalive_timeout == 15.0
+
+    net.partitioned = True
+    await asyncio.sleep(1.2)
+    assert B in a.peers
+    assert await until(lambda: B not in a.peers, 2.0)
+
+
+@pytest.mark.parametrize("bad", [0, -1])
+def test_peer_timeout_must_be_positive(bad):
+    with pytest.raises(ValueError):
+        band_mod.Band(PSK, peer_timeout=bad)
 
 
 async def test_target_sending_only_unauthenticated_frames_is_lost(net, bands, monkeypatch):

@@ -43,7 +43,8 @@ class WebSocketTransport:
     """
 
     def __init__(self, url: str, *, ssl=None, open_timeout: float = 10.0,
-                 reconnect_min: float = 0.5, reconnect_max: float = 30.0):
+                 reconnect_min: float = 0.5, reconnect_max: float = 30.0,
+                 receive_timeout: Optional[float] = None):
         """
         Args:
             url: full ws:// or wss:// URL of the server, normally ending /band
@@ -51,6 +52,12 @@ class WebSocketTransport:
             open_timeout: seconds allowed for each connection attempt
             reconnect_min: first reconnect delay, doubled after each failure
             reconnect_max: ceiling of the reconnect delay
+            receive_timeout: drop the connection and make a new one when
+                nothing arrives for this many seconds: its path may be gone
+                with no word of it (another network, a NAT mapping lost).
+                The Band and its Channels carry on over the new connection.
+                For a Band whose peer_timeout is longer than this; give it
+                several keepalive intervals (SPEC §4.5). None: never
         """
         parts = urlsplit(url)
         if parts.scheme not in ("ws", "wss") or not parts.hostname:
@@ -60,6 +67,8 @@ class WebSocketTransport:
         self.open_timeout = open_timeout
         self.reconnect_min = reconnect_min
         self.reconnect_max = reconnect_max
+        self.receive_timeout = receive_timeout
+        self._heard_at = 0.0    # loop time of the last message received
 
         self.peer_address: Tuple[str, int] = (
             parts.hostname, parts.port or (443 if parts.scheme == "wss" else 80))
@@ -150,14 +159,18 @@ class WebSocketTransport:
         logger.info(f"WebSocket connected to {self.url}")
         sender = asyncio.create_task(self._send_loop(ws, queue))
         receiver = asyncio.create_task(self._recv_loop(ws))
+        tasks = {sender, receiver}
+        if self.receive_timeout is not None:
+            tasks.add(asyncio.create_task(self._silence(ws)))
         try:
             if self.on_connected is not None:
                 try:
                     self.on_connected()
                 except Exception as e:
                     logger.error(f"on_connected hook error: {e}")
-            # Either side ending (close or error) ends the connection.
-            done, _ = await asyncio.wait({sender, receiver},
+            # Either side ending (close or error) ends the connection, and so
+            # does silence.
+            done, _ = await asyncio.wait(tasks,
                                          return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 if not task.cancelled() and task.exception() is not None:
@@ -165,16 +178,32 @@ class WebSocketTransport:
         finally:
             self._send_queue = None
             self.local_address = None
-            for task in (sender, receiver):
+            for task in tasks:
                 task.cancel()
-            await asyncio.gather(sender, receiver, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _silence(self, ws):
+        """Returns once nothing has arrived for receive_timeout."""
+        loop = asyncio.get_running_loop()
+        self._heard_at = loop.time()
+        while True:
+            left = self._heard_at + self.receive_timeout - loop.time()
+            if left <= 0:
+                break
+            await asyncio.sleep(left)
+        logger.info(f"WebSocket to {self.url}: nothing for "
+                    f"{self.receive_timeout:g} s; reconnecting")
+        # No close handshake: nobody may be there to answer it.
+        ws.transport.abort()
 
     async def _send_loop(self, ws, queue: asyncio.Queue):
         while True:
             await ws.send(await queue.get())  # bytes -> one binary message
 
     async def _recv_loop(self, ws):
+        loop = asyncio.get_running_loop()
         async for message in ws:
+            self._heard_at = loop.time()
             # Text messages and binaries shorter than a frame are ignored.
             if not isinstance(message, bytes) or len(message) < MIN_PACKET_SIZE:
                 continue

@@ -779,3 +779,12 @@ async def test_peer_restart_resets_and_reopens_udp_mode():
         assert await until(lambda: p2.msgs == [b"ack:second life"])
     finally:
         await shutdown(ep, p2)
+
+
+async def test_peer_timeout_is_per_key():
+    # SPEC §4.5: one Endpoint waits longer for the keys it was asked to.
+    ep = Endpoint(hostname="hub", send=lambda path, frame: None)
+    patient, usual = ep.add_key("a", peer_timeout=90), ep.add_key("b")
+    assert (patient.peer_timeout, usual.peer_timeout) == (90, None)
+    assert ep.add_key("a") is patient
+    assert patient.peer_timeout == 90
