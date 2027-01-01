@@ -40,6 +40,7 @@ DEFAULT_WINDOW = 32      # §6.4 sliding window (frames)
 DEFAULT_RTO = 0.5        # §6.4 retransmission timeout (seconds)
 MAX_FRAME_DATA = MAX_CHANNEL_DATA  # §6.4: 1024 bytes per frame
 MAX_RETRIES = 10         # give up on a frame after this many RTOs (dead peer)
+MAX_BACKOFF = 5.0        # with peer_timeout: the longest wait between resends (seconds)
 
 # Queue sentinel: FIN ordered behind already-queued data so close() cannot
 # reorder ahead of a window-blocked send() (§6.3 FIN consumes the next seq).
@@ -92,6 +93,7 @@ class _Unacked:
     data: bytes
     sent_at: float = field(default_factory=time.monotonic)
     retries: int = 0
+    first_sent_at: float = field(default_factory=time.monotonic)
 
 
 class Channel:
@@ -172,6 +174,10 @@ class Channel:
         # §6.4 reliability state.
         self.window_size = DEFAULT_WINDOW
         self.rto = DEFAULT_RTO
+        # Seconds an unacknowledged frame is resent before the peer is given
+        # up (§6.7 (g)); None: MAX_RETRIES resends, one per RTO. Set by a Band
+        # with a peer_timeout.
+        self.peer_timeout: Optional[float] = None
         self._remote_window = DEFAULT_WINDOW
         self._send_buffer: Dict[int, _Unacked] = {}   # inner seq -> frame
         self._send_queue: deque = deque()             # window-blocked frames
@@ -593,12 +599,32 @@ class Channel:
             return  # no loop (sync/standalone use): retransmission inert
         self._retransmit_task = loop.create_task(self._retransmit_loop())
 
+    def _resend_after(self, retries: int) -> float:
+        """Seconds to wait for an ACK before the next resend (§6.4).
+
+        With a peer_timeout the wait doubles per resend: a peer that stands
+        still must not wake to a queue of copies of the same frames. At least
+        MAX_RETRIES resends always fit in the peer_timeout."""
+        if self.peer_timeout is None:
+            return self.rto
+        return min(self.rto * 2 ** min(retries, 16), MAX_BACKOFF,
+                   self.peer_timeout / MAX_RETRIES)
+
+    def _given_up(self, frame: _Unacked, now: float) -> bool:
+        """§6.7 (g). With a peer_timeout both must hold, the wait and the
+        resends: when this side itself stood still, the clock alone says
+        nothing about the peer."""
+        return frame.retries >= MAX_RETRIES and (
+            self.peer_timeout is None
+            or now - frame.first_sent_at >= self.peer_timeout)
+
     async def _retransmit_loop(self):
         """§6.4: resend unacked frames after RTO, each re-encrypted under a
         fresh outer sequence via _transmit (never the original ciphertext).
 
-        Bounded: a frame retransmitted MAX_RETRIES times with no ACK means the
-        peer is gone (it never sent RST). We give up and tear the channel down
+        Bounded: a frame retransmitted MAX_RETRIES times with no ACK (and, with
+        a peer_timeout, for at least that long) means the peer is gone (it
+        never sent RST). We give up and tear the channel down
         rather than resend forever — otherwise a vanished peer leaves this task
         flooding the network and consuming outer sequences indefinitely."""
         while True:
@@ -609,10 +635,11 @@ class Channel:
                 now = time.monotonic()
                 for seq in sorted(self._send_buffer):
                     frame = self._send_buffer.get(seq)
-                    if frame is not None and (now - frame.sent_at) >= self.rto:
-                        if frame.retries >= MAX_RETRIES:
+                    if (frame is not None and now - frame.sent_at
+                            >= self._resend_after(frame.retries)):
+                        if self._given_up(frame, now):
                             logger.warning(f"Channel {self.channel_id}: peer "
-                                           f"unresponsive after {MAX_RETRIES} "
+                                           f"unresponsive after {frame.retries} "
                                            f"retransmits; tearing down")
                             if self._lifecycle:
                                 # §6.7 (g): reset, so it can be reopened.

@@ -374,7 +374,15 @@ the session.
 {"type": 3, "payload": {}}
 ```
 
-Sent every 5 seconds. Peer is considered dead after 3 missed intervals (15s).
+Sent every 5 seconds. Peer is considered dead after `PEER_TIMEOUT` without a
+word from it: by default 3 missed intervals (15s).
+
+`PEER_TIMEOUT` is a default, not a fixed constant. An implementation MAY let
+the application set a longer or shorter one per band or per peer. It is a local
+decision, never sent and with no effect on the wire, so peers with different
+values interoperate; but each side applies its own, so the side with the
+shorter wait is the one that ends the link. An application that needs a longer
+wait sets it on both sides, and agrees on it by its own means.
 
 ### 4.6 FOCUS_CHANGE (0x04)
 
@@ -685,7 +693,10 @@ Initiator                           Responder
 - Sliding window flow control (default window: 32 packets).
 - Out-of-order frames buffered and reordered by inner `seq` (§6.1).
 - Unacknowledged frames retransmitted after RTO (default: 500ms), each
-  retransmission re-encrypted under a fresh outer sequence (§6.1).
+  retransmission re-encrypted under a fresh outer sequence (§6.1). A sender
+  MAY wait longer before each further retransmission of the same frame; one
+  whose `PEER_TIMEOUT` is set longer than the default (§4.5) SHOULD, so that a
+  peer that stood still does not wake to many copies of each frame.
 - Maximum frame data: 1024 bytes (larger messages use §6.6).
 
 ### 6.5 States
@@ -777,7 +788,9 @@ sequence and is never retransmitted. A peer MUST NOT send RST in answer to a
 SYN, a pure ACK, or an RST.
 
 (g) **Giving up.** A sender that stops retransmitting after a bounded number of
-attempts resets the Channel (c) instead of leaving it unusable.
+attempts resets the Channel (c) instead of leaving it unusable. Where the
+application set a `PEER_TIMEOUT` (§4.5), the sender goes on for at least that
+long before it gives up.
 
 A peer that implements none of (b) to (g) interoperates as before. A peer that
 implements them interoperates with one that does not; the old peer simply does
@@ -951,6 +964,10 @@ A client:
 - on any close or error, reconnects with exponential backoff and jitter, and
   sends HELLO on each new connection. Frames sent while disconnected are lost,
   as on UDP; Channels retransmit;
+- MAY also drop and replace a connection on which nothing has arrived for
+  several `KEEPALIVE_INTERVAL`s, as TCP can take minutes to report a path that
+  is gone. One whose `PEER_TIMEOUT` is set longer than the default (§4.5)
+  SHOULD;
 - treats every frame on the connection as coming from one peer, the server's
   address. Through a relay that address stands for every other member of the
   band (§10); at a terminating endpoint it is the endpoint.
@@ -1383,7 +1400,7 @@ PROTOCOL_VERSION   = 3       (single wire version; maps 1.0->1, 1.1->2, 1.2->3.
                              12-byte nonce, mandatory capability + cipher negotiation.)
 BASELINE_CIPHER    = "chacha20-poly1305"   (v1.2; mandatory AEAD, §3.2)
 KEEPALIVE_INTERVAL = 5       (seconds)
-PEER_TIMEOUT       = 15      (seconds, 3x keepalive)
+PEER_TIMEOUT       = 15      (seconds, 3x keepalive; the default, §4.5)
 DEFAULT_WINDOW     = 32      (packets)
 DEFAULT_RTO        = 500     (milliseconds)
 MAX_CHANNEL_DATA   = 1024    (bytes per Channel packet)
@@ -1538,3 +1555,4 @@ in every libsodium binding, Go `x/crypto`, Node `crypto`,
 | 1.1     | 2026-05-11 | Added §3.4 local crypto profile, §5.4 StreamHeader + dmabuf descriptor (capability-gated), §9.4 AF_UNIX transport, §9.5 send-loop priority across transports, §12.5 capability negotiation. `PROTOCOL_VERSION` → 2. Backwards-compatible: v1.0 peers continue to interoperate. |
 | 1.2     | 2026-06-30 | **Breaking wire revision** (collapsed into 1.2 — pre-adoption, sole consumer upgraded in lockstep; no version spam). **Browser/edge:** §9.6 WebTransport (Stream→datagrams, Channel/Control→reliable QUIC streams, length-prefixed), §5.5 WebCodecs decode of §5.4 codec Streams, §4.9 `KEYFRAME_REQ` + §4.10 `RATE_HINT`, §9.3 TCP head-of-line caveat. **Crypto remediation:** AEAD is now a negotiated suite — ChaCha20-Poly1305 (IETF) mandatory baseline + AES-256-GCM optional (§3.2); 12-byte nonce (was 24); per-cipher key derivation (§3.1); real AEAD AAD (the pre-v1.2 Python reference wrongly used XSalsa20/`SecretBox` with AAD prepended — non-interoperable with the spec/Rust). **Capability announce is now foundational/mandatory** with an ordered `ciphers` list and end-to-end cipher negotiation (§3.5, §4.3, §12.5). Replay protection §3.3 SHOULD→MUST. An application's Channel fragmentation envelope promoted to §6.6. **§6 Channel:** inner per-channel `seq` field added to §6.1 — the outer packet sequence is the AEAD nonce from the one shared per-session `SequenceSource` (§3.3) and is not contiguous per channel; reliability (acks, ordering, retransmits, dedup) tracks the inner `seq`, and retransmissions re-encrypt under a fresh outer sequence. **§7 Board / §8 Drop** specified (were "Future"): Board is a last-writer-wins replicated map with Lamport-clock timestamps and digest-driven anti-entropy; Drop is receiver-driven chunked, resumable file distribution; capabilities `board-v1`/`drop-v1`. Version fields reconciled to one `PROTOCOL_VERSION` (= 3; 1.0→1, 1.1→2, 1.2→3). |
 | 1.2 (addendum) | 2026-10-12 | **Additive, wire-compatible; `PROTOCOL_VERSION` stays 3.** §10.1 optional hub addressed routing: new channel types Route (0x05), which declares a peer's 16-bit route id (`route_id = first nonzero BE u16 of SHA-256("telesthete-route-v1:" ‖ name)`), and Addressed (0x06), an application datagram whose `channel_id` is the destination route id. A routing hub consumes Route and delivers Addressed frames only to the eligible peers that declared the id, broadcasting everything else — Channel (0x02) included — as before. §10.1 documents the receiver compatibility matrix and the targeted-denial exposure of unauthenticated declarations. §6.6 reassembly hardening guidance (per-chunk cap, declared-`total` cap, optional byte budget, evicted-id memory). |
+| 1.2 (addendum) | 2027-01-01 | **Additive, wire-compatible; `PROTOCOL_VERSION` stays 3.** §4.5: `PEER_TIMEOUT` is a default the application may change, on its own side only. §9.3: a WebSocket client may replace a silent connection. §6.4, §6.7 (g): with a changed `PEER_TIMEOUT`, retransmissions back off and go on for at least that long. |

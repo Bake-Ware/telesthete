@@ -70,7 +70,8 @@ class Band:
         ciphers: Optional[List[str]] = None,
         session_epoch: Optional[int] = None,
         reconnect: bool = False,
-        transport=None
+        transport=None,
+        peer_timeout: Optional[float] = None
     ):
         """
         Initialize a Band
@@ -92,8 +93,18 @@ class Band:
                 start(), async run(), async stop(), register_handler(),
                 send() and local_address, as UDPTransport does; for example
                 telesthete.transport.websocket.WebSocketTransport (§9.3)
+            peer_timeout: seconds without an answer before a peer is given up
+                (SPEC §4.5), for links whose far end can stand still for
+                longer than PEER_TIMEOUT. A Channel frame is then resent with
+                backoff and given up after the same wait (§6.4, §6.7 (g)).
+                It takes effect on this side only: set it on both, or the side
+                with the shorter wait still ends the link. None: the
+                defaults, PEER_TIMEOUT and a fixed number of resends.
         """
+        if peer_timeout is not None and not peer_timeout > 0:
+            raise ValueError(f"peer_timeout must be positive, got {peer_timeout!r}")
         self.psk = psk
+        self.peer_timeout = peer_timeout
         self.reconnect = reconnect
         self.hostname = hostname or socket.gethostname()
         self.bind_address = bind_address
@@ -275,6 +286,8 @@ class Band:
                 self._remove_peer(stale.address)
             logger.info(f"Peer joined: {hostname} at {peer_addr}")
             peer = Peer(peer_addr, hostname)
+            if self.peer_timeout is not None:
+                peer.keepalive_timeout = self.peer_timeout
             self.peers[peer_addr] = peer
             self.control.add_destination(peer_addr)
             for stream in self.streams.values():
@@ -461,6 +474,7 @@ class Band:
                           recv_crypto=self.recv_crypto,
                           seq_source=self.seq_source)
         channel._lifecycle = self.reconnect
+        channel.peer_timeout = self.peer_timeout
         self.channels[channel_id] = channel
         self._register_channel_handler()
         logger.info(f"Opened channel {channel_id} to {peer_addr}")
@@ -745,9 +759,11 @@ class Band:
             try:
                 await asyncio.sleep(0.1)
                 now = time.time()
+                timeout = (_PEER_TIMEOUT if self.peer_timeout is None
+                           else self.peer_timeout)
                 for addr, target in list(self._targets.items()):
                     if target.answered:
-                        if now - target.heard_at >= _PEER_TIMEOUT:
+                        if now - target.heard_at >= timeout:
                             # Step 3: lost. Evict (§4.5) and resume step 2.
                             logger.warning(f"Peer at {addr} lost; reconnecting")
                             self._remove_peer(addr)

@@ -166,12 +166,14 @@ class Endpoint:
 
     # ---------------------------------------------------------------- keys
 
-    def add_key(self, psk: str) -> Band:
+    def add_key(self, psk: str, peer_timeout: Optional[float] = None) -> Band:
         """Hold `psk`; return its Band (idempotent for the same psk).
 
         The Band's one peer is at `Endpoint.PEER`. It is created with
         reconnect=True (SPEC §4.11, §6.7) and, if the Endpoint is running,
-        started at once."""
+        started at once. `peer_timeout` is the Band's: how long this key's
+        peer may stay silent, so one Endpoint can wait longer for the peers
+        that do the same for it. A key already held keeps its own."""
         band_id = derive_band_id(psk)
         key = self._keys.get(band_id)
         if key is not None:
@@ -180,7 +182,7 @@ class Endpoint:
         band = Band(psk, hostname=self.hostname,
                     capabilities=self.capabilities, ciphers=self.ciphers,
                     session_epoch=self.session_epoch, reconnect=True,
-                    transport=view)
+                    transport=view, peer_timeout=peer_timeout)
         key = _Key(band, view)
         self._keys[band_id] = key
         if self._running:
